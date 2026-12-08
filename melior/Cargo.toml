@@ -11,13 +11,15 @@ keywords.workspace = true
 categories = ["api-bindings"]
 
 [dependencies]
-melior-macro = { path = "../melior-macro", version = "0.30.0" }
+melior-macro = { path = "../melior-macro", version = "0.30.3" }
 mlir-sys = "230.0.2"
+thiserror = "2.0.21"
 
 [dev-dependencies]
 indoc = "2.0.7"
 insta = "1.47.2"
 pretty_assertions = "1.4.1"
+tempfile = "3.27.0"
 trybuild = { version = "1.0.108", features = ["diff"] }
 
 [features]

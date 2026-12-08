@@ -1,13 +1,5 @@
 macro_rules! type_traits {
     ($name: ident, $is_type: ident, $string: expr) => {
-        impl<'c> $name<'c> {
-            unsafe fn from_raw(raw: MlirType) -> Self {
-                Self {
-                    r#type: unsafe { Type::from_raw(raw) },
-                }
-            }
-        }
-
         impl<'c> TryFrom<crate::ir::r#type::Type<'c>> for $name<'c> {
             type Error = crate::Error;
 
@@ -20,16 +12,25 @@ macro_rules! type_traits {
             }
         }
 
-        impl<'c> crate::ir::r#type::TypeLike<'c> for $name<'c> {
-            fn to_raw(&self) -> mlir_sys::MlirType {
-                self.r#type.to_raw()
-            }
+        type_traits_without_try_from!($name);
+    };
+}
+
+macro_rules! float_type {
+    ($name:ident, $is_type:ident, $string:literal, $get_name:ident, $get_type_id:ident) => {
+        #[doc = concat!(" A ", $string, " type.")]
+        #[derive(Clone, Copy, Debug, Hash)]
+        pub struct $name<'c> {
+            r#type: Type<'c>,
         }
 
-        impl<'c> core::fmt::Display for $name<'c> {
-            fn fmt(&self, formatter: &mut core::fmt::Formatter) -> core::fmt::Result {
-                core::fmt::Display::fmt(&self.r#type, formatter)
-            }
-        }
+        type_traits!($name, $is_type, $string);
+
+        class_functions!(
+            $name,
+            concat!($string, " type"),
+            name = $get_name,
+            type_id = $get_type_id
+        );
     };
 }
