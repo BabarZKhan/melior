@@ -1,12 +1,14 @@
 //! Operations and operation builders.
 
 mod builder;
+mod operand;
 mod operation_like;
 mod printing_flags;
 mod result;
 
 pub use self::{
     builder::OperationBuilder,
+    operand::OperationOperand,
     operation_like::{OperationLike, OperationMutLike, WalkOrder, WalkResult},
     printing_flags::OperationPrintingFlags,
     result::OperationResult,
@@ -14,8 +16,10 @@ pub use self::{
 use crate::{
     Error,
     context::Context,
+    string_ref::StringRef,
     utility::{collect_bytes_callback, print_callback, print_string_callback},
 };
+use alloc::ffi::CString;
 use core::{
     cell::Cell,
     ffi::c_void,
@@ -28,7 +32,8 @@ use core::{
     mem::{forget, transmute},
 };
 use mlir_sys::{
-    MlirOperation, mlirOperationClone, mlirOperationDestroy, mlirOperationEqual, mlirOperationPrint,
+    MlirOperation, mlirOperationClone, mlirOperationCreateParse, mlirOperationDestroy,
+    mlirOperationEqual, mlirOperationPrint,
 };
 
 /// An operation.
@@ -37,7 +42,29 @@ pub struct Operation<'c> {
     _context: PhantomData<Cell<&'c Context>>,
 }
 
-impl Operation<'_> {
+impl<'c> Operation<'c> {
+    /// Parses an operation.
+    ///
+    /// Returns `None` if the source contains a NUL byte, cannot be parsed, or
+    /// does not contain exactly one top-level operation. Operations without
+    /// locations in the source get file locations with the source name.
+    ///
+    /// On malformed sources, the MLIR parser can read memory out of bounds or
+    /// crash, and so can uses of the objects it creates. Untrusted sources must
+    /// not be parsed.
+    pub fn parse(context: &'c Context, source: &str, source_name: &str) -> Option<Self> {
+        let source = CString::new(source).ok()?;
+        let source = StringRef::from_c_str(&source);
+
+        unsafe {
+            Self::from_option_raw(mlirOperationCreateParse(
+                context.to_raw(),
+                source.to_raw(),
+                StringRef::new(source_name).to_raw(),
+            ))
+        }
+    }
+
     /// Creates an operation from a raw object.
     ///
     /// # Safety
@@ -136,6 +163,7 @@ impl Debug for Operation<'_> {
 
 /// A reference to an operation.
 #[derive(Clone, Copy)]
+#[repr(transparent)]
 pub struct OperationRef<'c, 'a> {
     raw: MlirOperation,
     _reference: PhantomData<&'a Operation<'c>>,
@@ -664,6 +692,87 @@ mod tests {
     }
 
     #[test]
+    fn parse() {
+        let context = create_test_context();
+
+        assert_eq!(
+            Operation::parse(&context, "func.func private @foo()", "foo.mlir")
+                .unwrap()
+                .to_string(),
+            "func.func private @foo()\n"
+        );
+    }
+
+    #[test]
+    fn parse_with_source_name() {
+        let context = create_test_context();
+
+        assert_eq!(
+            Operation::parse(&context, "func.func private @foo()", "foo.mlir")
+                .unwrap()
+                .location(),
+            Location::new(&context, "foo.mlir", 1, 1)
+        );
+    }
+
+    #[test]
+    fn parse_without_reading_beyond_source() {
+        let context = create_test_context();
+
+        assert_eq!(
+            Operation::parse(
+                &context,
+                "func.func private @foo() -> i3264"
+                    .strip_suffix("64")
+                    .unwrap(),
+                "foo.mlir"
+            )
+            .unwrap()
+            .to_string(),
+            "func.func private @foo() -> i32\n"
+        );
+    }
+
+    #[test]
+    fn fail_to_parse_empty_source() {
+        assert!(Operation::parse(&create_test_context(), "", "foo.mlir").is_none());
+    }
+
+    #[test]
+    fn fail_to_parse_invalid_syntax() {
+        assert!(Operation::parse(&create_test_context(), "func.func", "foo.mlir").is_none());
+    }
+
+    #[test]
+    fn fail_to_parse_two_operations() {
+        assert!(
+            Operation::parse(
+                &create_test_context(),
+                "func.func private @foo()\nfunc.func private @bar()",
+                "foo.mlir"
+            )
+            .is_none()
+        );
+    }
+
+    #[test]
+    fn fail_to_parse_invalid_operation() {
+        assert!(Operation::parse(&create_test_context(), "func.return", "foo.mlir").is_none());
+    }
+
+    #[test]
+    fn fail_to_parse_source_with_nul_byte() {
+        assert!(
+            Operation::parse(
+                &create_test_context(),
+                "func.func private @foo()\0",
+                "foo.mlir"
+            )
+            .is_none()
+        );
+    }
+
+    #[test]
     fn name() {
         let context = Context::new();
         context.set_allow_unregistered_dialects(true);
@@ -758,6 +867,46 @@ mod tests {
         assert_eq!(
             operation.operands().skip(1).collect::<Vec<_>>(),
             vec![argument, argument]
+        );
+    }
+
+    #[test]
+    fn operation_operand() {
+        let context = create_test_context();
+        context.set_allow_unregistered_dialects(true);
+        let location = Location::unknown(&context);
+        let block = Block::new(&[Type::index(&context); 2], &[location; 2]).unwrap();
+        let operation = OperationBuilder::new("foo", location)
+            .add_operands(&[
+                block.argument(0).unwrap().into(),
+                block.argument(1).unwrap().into(),
+            ])
+            .build()
+            .unwrap();
+        let operand = unsafe { operation.operation_operand(1) }.unwrap();
+
+        assert_eq!(operand.value(), block.argument(1).unwrap().into());
+        assert_eq!(operand.operand_number(), 1);
+    }
+
+    #[test]
+    fn fail_to_get_operation_operand_out_of_bounds() {
+        let context = create_test_context();
+        context.set_allow_unregistered_dialects(true);
+        let location = Location::unknown(&context);
+        let block = Block::new(&[Type::index(&context)], &[location]).unwrap();
+        let operation = OperationBuilder::new("foo", location)
+            .add_operands(&[block.argument(0).unwrap().into()])
+            .build()
+            .unwrap();
+
+        assert_eq!(
+            unsafe { operation.operation_operand(1) }.unwrap_err(),
+            Error::PositionOutOfBounds {
+                name: "operation operand",
+                value: operation.to_string(),
+                index: 1,
+            }
         );
     }
 
